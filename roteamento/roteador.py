@@ -28,23 +28,17 @@ class Router:
         self.my_address = my_address
         self.neighbors = neighbors
         self.my_network = my_network
-        self.update_interval = update_interval
+        self.update_interval = 1
 
-        # TODO: Este é o local para criar e inicializar sua tabela de roteamento.
-        #
-        # 1. Crie a estrutura de dados para a tabela de roteamento. Um dicionário é
-        #    uma ótima escolha, onde as chaves são as redes de destino (ex: '10.0.1.0/24')
-        #    e os valores são outro dicionário contendo 'cost' e 'next_hop'.
-        #    Ex: {'10.0.1.0/24': {'cost': 0, 'next_hop': '10.0.1.0/24'}}
-        #
-        # 2. Adicione a rota para a rede que este roteador administra diretamente
-        #    (a rede em 'self.my_network'). O custo para uma rede diretamente
-        #    conectada é 0, e o 'next_hop' pode ser a própria rede ou o endereço do roteador.
-        #
-        # 3. Adicione as rotas para seus vizinhos diretos, usando o dicionário
-        #    'self.neighbors'. Para cada vizinho, o 'cost' é o custo do link direto
-        #    e o 'next_hop' é o endereço do próprio vizinho.
         self.routing_table = {}
+
+        # adding route to the network the router administrates
+        self.routing_table[self.my_network] = {'cost': 0, 'next_hop': self.my_network}
+        
+        # filling the routing table based on the neighbors informations
+        for neighbor, cost in self.neighbors.items():
+            
+            self.routing_table[neighbor] = {'cost': cost, 'next_hop': neighbor}
 
         print("Tabela de roteamento inicial:")
         print(json.dumps(self.routing_table, indent=4))
@@ -58,15 +52,115 @@ class Router:
         thread.daemon = True
         thread.start()
 
+
     def _periodic_update_loop(self):
         """Loop que envia atualizações de roteamento em intervalos regulares."""
         while True:
-            time.sleep(self.update_interval)
             print(f"[{time.ctime()}] Enviando atualizações periódicas para os vizinhos...")
             try:
                 self.send_updates_to_neighbors()
             except Exception as e:
                 print(f"Erro durante a atualização periódida: {e}")
+            time.sleep(self.update_interval)
+
+
+    #------------------ Sumarizacao
+
+    def toInt(self, ip: str) -> int:
+        a, b, c, d = map(int, ip.split('.'))
+        return (a << 24) | (b << 16) | (c << 8) | d
+
+    def toIP(self, x: int) -> str:
+        return ".".join(str((x >> s) & 255) for s in (24, 16, 8, 0))
+
+    def tiraHost(self, ip_int: int, mask: int) -> int:
+        host_bits = 32 - mask
+        return (ip_int >> host_bits) << host_bits
+
+    def merge(self, lista, mask): 
+
+        atStr = lista[0]
+        at, _ = atStr.split('/')
+        at = self.toInt(at)
+        at = self.tiraHost(at, mask)
+
+        for pref in range(mask, 0, -1):
+            ok = True
+            for h in lista:
+                ip, _ = h.split('/')
+                ip = self.toInt(ip)
+                ip = self.tiraHost(ip, mask)
+                if (at >> (32-pref)) != (ip >> (32-pref)):
+                    ok = False
+                    break
+
+            if ok:
+                return pref
+                
+        return 0
+    
+                    #[ip,custo]       #adc as sumarizacoes
+    def tenta(self, lista,      l, r, listaMerge           , mask, limiteMask = 16):
+        if(l > r):
+            return 
+        
+        if l == r :
+            listaMerge.append(lista[l])
+            return
+        
+        ips = []
+        custo = 0
+        for ip, c in lista[l:r+1]:
+            ips.append(ip)
+            custo = max(custo, c)
+
+        tamanhoMask = self.merge(ips[l:r+1], mask)
+
+        if tamanhoMask <=  limiteMask :
+            mid = (l+r)//2
+            self.tenta(lista, l, mid, listaMerge, mask, limiteMask)
+            self.tenta(lista, mid+1, r, listaMerge, mask, limiteMask)
+        
+        else:
+            newIpStr = ips[l]
+            newIp, _ = newIpStr.split('/')
+            newIp = self.toInt(newIp)
+            newIp = self.tiraHost(newIp, tamanhoMask)
+            newIp = self.toIP(newIp)
+            newIp = newIp + "/" + str(tamanhoMask)
+
+            listaMerge.append((newIp, custo))
+
+        return
+
+    def _summarize_table(self, table, min_max: int = 16):
+        out = {}
+        groups = {}  # (next_hop, mask) -> [(cidr, cost), ...]
+
+        # Só sumariza o que for CIDR; o resto copia direto
+        for dst, info in table.items():
+            if '/' not in dst:          # <- chave não é rede (ex.: '127.0.0.1:5001')
+                out[dst] = info
+                continue
+            ip_str, mask_str = dst.split('/')
+            mask = int(mask_str)
+            nh = info['next_hop']
+            groups.setdefault((nh, mask), []).append((dst, info['cost']))
+
+        for (nh, mask), items in groups.items():
+            items_sorted = sorted(
+                items,
+                key=lambda p: self.tiraHost(self.toInt(p[0].split('/')[0]), mask)
+            )
+            merged_list = []
+            if items_sorted:
+                self.tenta(items_sorted, 0, len(items_sorted)-1, merged_list, mask, min_max)
+            for cidr, cost in merged_list:
+                out[cidr] = {'cost': cost, 'next_hop': nh}
+
+        return out
+    
+    #------------------
 
     def send_updates_to_neighbors(self):
         """
@@ -81,7 +175,7 @@ class Router:
         # 2. IMPLEMENTE A LÓGICA DE SUMARIZAÇÃO nesta cópia.
         # 3. ENVIE A CÓPIA SUMARIZADA no payload, em vez da tabela original.
         
-        tabela_para_enviar = self.routing_table # ATENÇÃO: Substitua pela cópia sumarizada.
+        tabela_para_enviar = self._summarize_table(self.routing_table) # ATENÇÃO: Substitua pela cópia sumarizada.
 
         payload = {
             "sender_address": self.my_address,
@@ -95,6 +189,26 @@ class Router:
                 requests.post(url, json=payload, timeout=5)
             except requests.exceptions.RequestException as e:
                 print(f"Não foi possível conectar ao vizinho {neighbor_address}. Erro: {e}")
+
+    def update_table_using_bellman_ford(self, sender_address, sender_table):
+
+        if not self.routing_table.get(sender_address):
+            return None
+
+        for sender_neighbor, info in sender_table.items():
+
+            new_cost = self.routing_table[sender_address]['cost'] + info['cost']
+
+            if not self.routing_table.get(sender_neighbor):
+                self.routing_table[sender_neighbor] = {}
+                self.routing_table[sender_neighbor]['cost'] = new_cost
+                self.routing_table[sender_neighbor]['next_hop'] = sender_address
+            else:
+                if self.routing_table[sender_neighbor]['cost'] > new_cost:
+                    self.routing_table[sender_neighbor]['cost'] = new_cost
+                    self.routing_table[sender_neighbor]['next_hop'] = sender_address
+
+
 
 # --- API Endpoints ---
 # Instância do Flask e do Roteador (serão inicializadas no main)
@@ -153,6 +267,10 @@ def receive_update():
     #
     # 6. Mantenha um registro se sua tabela mudou ou não. Se mudou, talvez seja
     #    uma boa ideia imprimir a nova tabela no console.
+
+    router_instance.update_table_using_bellman_ford(sender_address, sender_table)
+    print(f"Atualização da routing table após recebimento de {sender_address}:")
+    print(json.dumps(router_instance.routing_table, indent=4))
 
     return jsonify({"status": "success", "message": "Update received"}), 200
 
