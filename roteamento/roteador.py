@@ -11,33 +11,35 @@ from flask import Flask, jsonify, request
 
 class Router:
     """
-    Representa um roteador que executa o algoritmo de Vetor de Distância.
+    Representa um roteador que executa o algoritmo de vetor de distância.
     """
 
-    def __init__(self, my_address, neighbors, my_network, update_interval=1):
+    def __init__(self, my_address, neighbors, my_network, update_interval=10):
         """
         Inicializa o roteador.
 
-        :param my_address: O endereço (ip:porta) deste roteador.
-        :param neighbors: Um dicionário contendo os vizinhos diretos e o custo do link.
-                          Ex: {'127.0.0.1:5001': 5, '127.0.0.1:5002': 10}
-        :param my_network: A rede que este roteador administra diretamente.
-                           Ex: '10.0.1.0/24'
-        :param update_interval: O intervalo em segundos para enviar atualizações, o tempo que o roteador espera 
-                                antes de enviar atualizações para os vizinhos.        """
+        :param my_address: o endereço (IP:porta) deste roteador.
+        :param neighbors: um dicionário contendo os vizinhos diretos e o custo do link.
+                          ex: {'127.0.0.1:5001': 5, '127.0.0.1:5002': 10}
+        :param my_network: a rede que este roteador administra diretamente.
+                           ex: '10.0.1.0/24'
+        :param update_interval: o intervalo em segundos para enviar atualizações.
+        """
         self.my_address = my_address
         self.neighbors = neighbors
         self.my_network = my_network
-        self.update_interval = 1
+        self.update_interval = update_interval
+        self.iteration = 0
+        self.INFINITY = 16  # Métrica infinita para RIP
 
         self.routing_table = {}
+        self.failed_neighbors = set()  # Controle de vizinhos que falharam
 
-        # adding route to the network the router administrates
+        # Adicionando rota para a rede que o roteador administra
         self.routing_table[self.my_network] = {'cost': 0, 'next_hop': self.my_network}
         
-        # filling the routing table based on the neighbors informations
+        # Preenchendo a tabela de roteamento baseada nas informações dos vizinhos
         for neighbor, cost in self.neighbors.items():
-            
             self.routing_table[neighbor] = {'cost': cost, 'next_hop': neighbor}
 
         print("Tabela de roteamento inicial:")
@@ -52,7 +54,6 @@ class Router:
         thread.daemon = True
         thread.start()
 
-
     def _periodic_update_loop(self):
         """Loop que envia atualizações de roteamento em intervalos regulares."""
         while True:
@@ -60,175 +61,308 @@ class Router:
             try:
                 self.send_updates_to_neighbors()
             except Exception as e:
-                print(f"Erro durante a atualização periódida: {e}")
+                print(f"Erro durante a atualização periódica: {e}")
+
             time.sleep(self.update_interval)
 
+    # ------------------ SUMARIZAÇÃO ------------------
 
-    #------------------ Sumarizacao
-
-    def toInt(self, ip: str) -> int:
+    def to_int(self, ip: str) -> int:
+        """Converte IP string para inteiro."""
         a, b, c, d = map(int, ip.split('.'))
         return (a << 24) | (b << 16) | (c << 8) | d
 
-    def toIP(self, x: int) -> str:
+    def to_ip(self, x: int) -> str:
+        """Converte inteiro para IP string."""
         return ".".join(str((x >> s) & 255) for s in (24, 16, 8, 0))
 
-    def tiraHost(self, ip_int: int, mask: int) -> int:
+    def remove_host_bits(self, ip_int: int, mask: int) -> int:
+        """Remove bits de host, mantendo apenas a parte de rede."""
         host_bits = 32 - mask
         return (ip_int >> host_bits) << host_bits
 
-    def merge(self, lista, mask): 
+    def find_common_prefix_length(self, ip_list, mask):
+        """Encontra o comprimento do prefixo comum entre IPs."""
+        if not ip_list:
+            return 0
+            
+        first_ip = ip_list[0]
+        first_ip_str, _ = first_ip.split('/')
+        first_ip_int = self.to_int(first_ip_str)
+        first_ip_int = self.remove_host_bits(first_ip_int, mask)
 
-        atStr = lista[0]
-        at, _ = atStr.split('/')
-        at = self.toInt(at)
-        at = self.tiraHost(at, mask)
-
-        for pref in range(mask, 0, -1):
-            ok = True
-            for h in lista:
-                ip, _ = h.split('/')
-                ip = self.toInt(ip)
-                ip = self.tiraHost(ip, mask)
-                if (at >> (32-pref)) != (ip >> (32-pref)):
-                    ok = False
+        for prefix_len in range(mask, 0, -1):
+            all_match = True
+            for ip_cidr in ip_list:
+                ip_str, _ = ip_cidr.split('/')
+                ip_int = self.to_int(ip_str)
+                ip_int = self.remove_host_bits(ip_int, mask)
+                
+                if (first_ip_int >> (32 - prefix_len)) != (ip_int >> (32 - prefix_len)):
+                    all_match = False
                     break
-
-            if ok:
-                return pref
+            
+            if all_match:
+                return prefix_len
                 
         return 0
-    
-                    #[ip,custo]       #adc as sumarizacoes
-    def tenta(self, lista,      l, r, listaMerge           , mask, limiteMask = 16):
-        if(l > r):
+
+    def summarize_recursive(self, route_list, left, right, result_list, mask, min_mask=16):
+        """Recursivamente sumariza rotas usando divisão e conquista."""
+        if left > right:
             return 
         
-        if l == r :
-            listaMerge.append(lista[l])
+        if left == right:
+            result_list.append(route_list[left])
             return
-        
-        ips = []
-        custo = 0
-        for ip, c in lista[l:r+1]:
-            ips.append(ip)
-            custo = max(custo, c)
 
-        tamanhoMask = self.merge(ips[l:r+1], mask)
+        # Extrai apenas os IPs para verificar se podem ser sumarizados
+        ip_list = [route[0] for route in route_list[left:right+1]]
+        common_prefix_len = self.find_common_prefix_length(ip_list, mask)
 
-        if tamanhoMask <=  limiteMask :
-            mid = (l+r)//2
-            self.tenta(lista, l, mid, listaMerge, mask, limiteMask)
-            self.tenta(lista, mid+1, r, listaMerge, mask, limiteMask)
-        
+        if common_prefix_len <= min_mask:
+            # Não pode sumarizar mais, divide recursivamente
+            mid = (left + right) // 2
+            self.summarize_recursive(route_list, left, mid, result_list, mask, min_mask)
+            self.summarize_recursive(route_list, mid + 1, right, result_list, mask, min_mask)
         else:
-            newIpStr = ips[l]
-            newIp, _ = newIpStr.split('/')
-            newIp = self.toInt(newIp)
-            newIp = self.tiraHost(newIp, tamanhoMask)
-            newIp = self.toIP(newIp)
-            newIp = newIp + "/" + str(tamanhoMask)
+            # Pode sumarizar
+            max_cost = max(route[1] for route in route_list[left:right+1])
+            
+            # Pega o primeiro IP e calcula a rede sumarizada
+            first_ip_str, _ = route_list[left][0].split('/')
+            first_ip_int = self.to_int(first_ip_str)
+            summarized_network_int = self.remove_host_bits(first_ip_int, common_prefix_len)
+            summarized_ip = self.to_ip(summarized_network_int)
+            summarized_cidr = f"{summarized_ip}/{common_prefix_len}"
+            
+            result_list.append((summarized_cidr, max_cost))
 
-            listaMerge.append((newIp, custo))
+    def _summarize_table(self, table, min_mask: int = 16):
+        """
+        Sumariza a tabela de roteamento, removendo rotas específicas que foram agregadas.
+        """
+        summarized = {}
+        groups = {}  # next_hop -> [(cidr, cost), ...]
 
-        return
-
-    def _summarize_table(self, table, min_max: int = 16):
-        out = {}
-        groups = {}  # (next_hop, mask) -> [(cidr, cost), ...]
-
-        # Só sumariza o que for CIDR; o resto copia direto
+        # Separa rotas CIDR das não-CIDR
         for dst, info in table.items():
-            if '/' not in dst:          # <- chave não é rede (ex.: '127.0.0.1:5001')
-                out[dst] = info
+            if '/' not in dst:  # Não é uma rede (ex: endereço de vizinho)
+                summarized[dst] = info
                 continue
-            ip_str, mask_str = dst.split('/')
-            mask = int(mask_str)
-            nh = info['next_hop']
-            groups.setdefault((nh, mask), []).append((dst, info['cost']))
+            
+            next_hop = info['next_hop']
+            groups.setdefault(next_hop, []).append((dst, info['cost']))
 
-        for (nh, mask), items in groups.items():
-            items_sorted = sorted(
-                items,
-                key=lambda p: self.tiraHost(self.toInt(p[0].split('/')[0]), mask)
-            )
-            merged_list = []
-            if items_sorted:
-                self.tenta(items_sorted, 0, len(items_sorted)-1, merged_list, mask, min_max)
-            for cidr, cost in merged_list:
-                out[cidr] = {'cost': cost, 'next_hop': nh}
+        # Sumariza cada grupo de rotas com o mesmo next_hop
+        for next_hop, routes in groups.items():
+            if len(routes) <= 1:
+                # Se só tem uma rota, não precisa sumarizar
+                for cidr, cost in routes:
+                    summarized[cidr] = {'cost': cost, 'next_hop': next_hop}
+                continue
 
-        return out
-    
-    #------------------
+            # Ordena as rotas por endereço IP para facilitar sumarização
+            routes_sorted = sorted(routes, key=lambda x: self.to_int(x[0].split('/')[0]))
+            
+            merged_routes = []
+            if routes_sorted:
+                # Assume máscara /24 como padrão para sumarização
+                self.summarize_recursive(routes_sorted, 0, len(routes_sorted) - 1, merged_routes, 24, min_mask)
+            
+            # Adiciona as rotas sumarizadas à tabela final
+            for cidr, cost in merged_routes:
+                summarized[cidr] = {'cost': cost, 'next_hop': next_hop}
+
+        return summarized
+
+    # ------------------ ENVIO DE ATUALIZAÇÕES ------------------
 
     def send_updates_to_neighbors(self):
         """
-        Envia a tabela de roteamento (potencialmente sumarizada) para todos os vizinhos.
+        Envia a tabela de roteamento (sumarizada) para todos os vizinhos.
+        Detecta vizinhos que falharam e marca suas rotas como inválidas.
         """
-        # TODO: O código abaixo envia a tabela de roteamento *diretamente*.
-        #
-        # ESTE TRECHO DEVE SER CHAMAADO APOS A SUMARIZAÇÃO.
-        #
-        # dica:
-        # 1. CRIE UMA CÓPIA da `self.routing_table` NÃO ALTERE ESTA VALOR.
-        # 2. IMPLEMENTE A LÓGICA DE SUMARIZAÇÃO nesta cópia.
-        # 3. ENVIE A CÓPIA SUMARIZADA no payload, em vez da tabela original.
+        # Sumariza a tabela antes de enviar
+        summarized_table = self._summarize_table(self.routing_table)
         
-        tabela_para_enviar = self._summarize_table(self.routing_table) # ATENÇÃO: Substitua pela cópia sumarizada.
+        # Remove rotas com custo infinito antes de enviar (poison reverse)
+        clean_table = {}
+        for dest, info in summarized_table.items():
+            if info['cost'] < self.INFINITY:
+                clean_table[dest] = info
 
         payload = {
             "sender_address": self.my_address,
-            "routing_table": tabela_para_enviar
+            "routing_table": clean_table
         }
 
+        newly_failed = set()
+        recovered_neighbors = set()
+        
         for neighbor_address in self.neighbors:
             url = f'http://{neighbor_address}/receive_update'
             try:
                 print(f"Enviando tabela para {neighbor_address}")
-                requests.post(url, json=payload, timeout=5)
+                response = requests.post(url, json=payload, timeout=5)
+                
+                # 🔧 CORREÇÃO: Se o vizinho estava marcado como falho e agora respondeu
+                if neighbor_address in self.failed_neighbors:
+                    print(f"Vizinho {neighbor_address} voltou a funcionar!")
+                    self.failed_neighbors.remove(neighbor_address)
+                    recovered_neighbors.add(neighbor_address)
+                    
+                    # Restaura imediatamente a rota direta com o custo original
+                    original_cost = self.neighbors[neighbor_address]
+                    self.routing_table[neighbor_address] = {
+                        'cost': original_cost,
+                        'next_hop': neighbor_address
+                    }
+                    print(f"Rota direta restaurada para {neighbor_address} com custo {original_cost}")
+                    
             except requests.exceptions.RequestException as e:
                 print(f"Não foi possível conectar ao vizinho {neighbor_address}. Erro: {e}")
+                
+                # Marca o vizinho como falho se não estava marcado antes
+                if neighbor_address not in self.failed_neighbors:
+                    newly_failed.add(neighbor_address)
+                    self.failed_neighbors.add(neighbor_address)
+
+        # Se há novos vizinhos que falharam, marca suas rotas como inválidas
+        if newly_failed:
+            self._handle_neighbor_failure(newly_failed)
+            
+        # Se há vizinhos que se recuperaram, força triggered update para acelerar convergência
+        if recovered_neighbors:
+            print(f"Vizinhos recuperados: {recovered_neighbors}. Enviando triggered update...")
+            threading.Thread(target=self._send_triggered_update).start()
+
+    def _handle_neighbor_failure(self, failed_neighbors):
+        """
+        Trata a falha de vizinhos marcando rotas via esses vizinhos como inválidas.
+        """
+        routes_changed = False
+        
+        for dest, info in list(self.routing_table.items()):
+            if info['next_hop'] in failed_neighbors:
+                print(f"Marcando rota para {dest} como inválida (via {info['next_hop']})")
+                self.routing_table[dest]['cost'] = self.INFINITY
+                routes_changed = True
+
+        if routes_changed:
+            print("Tabela após marcar rotas inválidas:")
+            print(json.dumps(self.routing_table, indent=4))
+            # Trigger update imediato para propagar a falha
+            threading.Thread(target=self._send_triggered_update).start()
+
+    def _send_triggered_update(self):
+        """Envia uma atualização imediata quando há mudanças na topologia."""
+        time.sleep(1)  # Pequeno delay para evitar tempestade de updates
+        print("Enviando triggered update devido a mudança na topologia...")
+        self.send_updates_to_neighbors()
+
+    # ------------------ BELLMAN-FORD ------------------
 
     def update_table_using_bellman_ford(self, sender_address, sender_table):
+        """
+        Atualiza a tabela de roteamento usando o algoritmo de Bellman-Ford.
+        """
+        if sender_address not in self.routing_table:
+            print(f"Ignorando update de {sender_address} - não é vizinho conhecido")
+            return
 
-        if not self.routing_table.get(sender_address):
-            return None
+        routes_changed = False
 
-        for sender_neighbor, info in sender_table.items():
+        for destination, info in sender_table.items():
+            # Ignora rotas para si mesmo
+            if destination == self.my_address:
+                continue
 
-            new_cost = self.routing_table[sender_address]['cost'] + info['cost']
+            # Ignora se o next_hop aponta para este roteador (evita loops)
+            if info.get('next_hop') == self.my_address:
+                continue
 
-            if not self.routing_table.get(sender_neighbor):
-                self.routing_table[sender_neighbor] = {}
-                self.routing_table[sender_neighbor]['cost'] = new_cost
-                self.routing_table[sender_neighbor]['next_hop'] = sender_address
+            # Calcula o novo custo via este vizinho
+            link_cost = self.routing_table[sender_address]['cost']
+            new_cost = link_cost + info['cost']
+
+            # Limita o custo ao infinito
+            if new_cost >= self.INFINITY:
+                new_cost = self.INFINITY
+
+            current_route = self.routing_table.get(destination)
+
+            if current_route is None:
+                # Nova rota
+                self.routing_table[destination] = {
+                    'cost': new_cost,
+                    'next_hop': sender_address
+                }
+                routes_changed = True
+                print(f"Nova rota adicionada: {destination} via {sender_address} (custo {new_cost})")
+                
             else:
-                if self.routing_table[sender_neighbor]['cost'] > new_cost:
-                    self.routing_table[sender_neighbor]['cost'] = new_cost
-                    self.routing_table[sender_neighbor]['next_hop'] = sender_address
+                # Rota existente - verifica se deve atualizar
+                should_update = False
+                
+                if current_route['next_hop'] == sender_address:
+                    # Sempre atualiza se a rota atual usa este vizinho (para propagar falhas)
+                    should_update = True
+                elif new_cost < current_route['cost']:
+                    # Atualiza se encontrou caminho melhor
+                    should_update = True
+                
+                if should_update:
+                    old_cost = current_route['cost']
+                    old_next_hop = current_route['next_hop']
+                    
+                    self.routing_table[destination] = {
+                        'cost': new_cost,
+                        'next_hop': sender_address
+                    }
+                    routes_changed = True
+                    
+                    print(f"Rota atualizada: {destination} - custo {old_cost}->{new_cost}, next_hop {old_next_hop}->{sender_address}")
+
+        if routes_changed:
+            self.iteration += 1
+            print(f"Tabela atualizada (iteração {self.iteration}):")
+            print(json.dumps(self.routing_table, indent=4))
+
+    # ------------------ LIMPEZA DE ROTAS INVÁLIDAS ------------------
+    
+    def cleanup_invalid_routes(self):
+        """Remove rotas com custo infinito da tabela."""
+        routes_to_remove = []
+        for dest, info in self.routing_table.items():
+            if info['cost'] >= self.INFINITY and dest != self.my_network:
+                routes_to_remove.append(dest)
+        
+        for dest in routes_to_remove:
+            del self.routing_table[dest]
+            print(f"Removida rota inválida: {dest}")
 
 
-
-# --- API Endpoints ---
-# Instância do Flask e do Roteador (serão inicializadas no main)
+# --- API ENDPOINTS ---
 app = Flask(__name__)
 router_instance = None
 
 @app.route('/routes', methods=['GET'])
 def get_routes():
     """Endpoint para visualizar a tabela de roteamento atual."""
-    # TODO: Aluno! Este endpoint está parcialmente implementado para ajudar na depuração.
-    # Você pode mantê-lo como está ou customizá-lo se desejar.
-    # - mantenha o routing_table como parte da resposta JSON.
     if router_instance:
+        # Limpa rotas inválidas antes de mostrar
+        router_instance.cleanup_invalid_routes()
+        
         return jsonify({
-            "message": "Não implementado!.",
-            "vizinhos" : router_instance.neighbors,
+            "message": "Tabela de roteamento atual",
+            "vizinhos": router_instance.neighbors,
             "my_network": router_instance.my_network,
             "my_address": router_instance.my_address,
             "update_interval": router_instance.update_interval,
-            "routing_table": router_instance.routing_table # Exibe a tabela de roteamento atual (a ser implementada)
+            "failed_neighbors": list(router_instance.failed_neighbors),
+            "routing_table": router_instance.routing_table,
+            "summarized_table": router_instance._summarize_table(router_instance.routing_table)
         })
     return jsonify({"error": "Roteador não inicializado"}), 500
 
@@ -245,37 +379,20 @@ def receive_update():
     if not sender_address or not isinstance(sender_table, dict):
         return jsonify({"error": "Missing sender_address or routing_table"}), 400
 
+    print(f"Iteração número: {router_instance.iteration}")
     print(f"Recebida atualização de {sender_address}:")
     print(json.dumps(sender_table, indent=4))
 
-    # TODO: Implemente a lógica de Bellman-Ford aqui.
-    #
-    # 1. Verifique se o remetente é um vizinho conhecido.
-    # 2. Obtenha o custo do link direto para este vizinho a partir de `router_instance.neighbors`.
-    # 3. Itere sobre cada rota (`network`, `info`) na `sender_table` recebida.
-    # 4. Calcule o novo custo para chegar à `network`:
-    #    novo_custo = custo_do_link_direto + info['cost']
-    # 5. Verifique sua própria tabela de roteamento:
-    #    a. Se você não conhece a `network`, adicione-a à sua tabela com o
-    #       `novo_custo` e o `next_hop` sendo o `sender_address`.
-    #    b. Se você já conhece a `network`, verifique se o `novo_custo` é menor
-    #       que o custo que você já tem. Se for, atualize sua tabela com o
-    #       novo custo e o novo `next_hop`.
-    #    c. (Opcional, mas importante para robustez): Se o `next_hop` para uma rota
-    #       for o `sender_address`, você deve sempre atualizar o custo, mesmo que
-    #       seja maior (isso ajuda a propagar notícias de links quebrados).
-    #
-    # 6. Mantenha um registro se sua tabela mudou ou não. Se mudou, talvez seja
-    #    uma boa ideia imprimir a nova tabela no console.
-
+    # Aplica o algoritmo de Bellman-Ford
     router_instance.update_table_using_bellman_ford(sender_address, sender_table)
-    print(f"Atualização da routing table após recebimento de {sender_address}:")
+    
+    print("Tabela após atualização ===============")
     print(json.dumps(router_instance.routing_table, indent=4))
 
     return jsonify({"status": "success", "message": "Update received"}), 200
 
 if __name__ == '__main__':
-    parser = ArgumentParser(description="Simulador de Roteador com Vetor de Distância")
+    parser = ArgumentParser(description="Simulador de roteador com vetor de distância")
     parser.add_argument('-p', '--port', type=int, default=5000, help="Porta para executar o roteador.")
     parser.add_argument('-f', '--file', type=str, required=True, help="Arquivo CSV de configuração de vizinhos.")
     parser.add_argument('--network', type=str, required=True, help="Rede administrada por este roteador (ex: 10.0.1.0/24).")
@@ -290,18 +407,18 @@ if __name__ == '__main__':
             for row in reader:
                 neighbors_config[row['vizinho']] = int(row['custo'])
     except FileNotFoundError:
-        print(f"Erro: Arquivo de configuração '{args.file}' não encontrado.")
+        print(f"Erro: arquivo de configuração '{args.file}' não encontrado.")
         exit(1)
     except (KeyError, ValueError) as e:
         print(f"Erro no formato do arquivo CSV: {e}. Verifique as colunas 'vizinho' e 'custo'.")
         exit(1)
 
     my_full_address = f"127.0.0.1:{args.port}"
-    print("--- Iniciando Roteador ---")
+    print("--- INICIANDO ROTEADOR ---")
     print(f"Endereço: {my_full_address}")
-    print(f"Rede Local: {args.network}")
-    print(f"Vizinhos Diretos: {neighbors_config}")
-    print(f"Intervalo de Atualização: {args.interval}s")
+    print(f"Rede local: {args.network}")
+    print(f"Vizinhos diretos: {neighbors_config}")
+    print(f"Intervalo de atualização: {args.interval}s")
     print("--------------------------")
 
     router_instance = Router(
