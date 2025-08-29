@@ -12,9 +12,10 @@ from flask import Flask, jsonify, request
 class Router:
     """
     Representa um roteador que executa o algoritmo de vetor de distância.
+    Otimizado para topologias em estrela com split horizon.
     """
 
-    def __init__(self, my_address, neighbors, my_network, update_interval=10):
+    def __init__(self, my_address, neighbors, my_network, update_interval=1):
         """
         Inicializa o roteador.
 
@@ -46,6 +47,7 @@ class Router:
         print(json.dumps(self.routing_table, indent=4))
 
         # Inicia o processo de atualização periódica em uma thread separada
+        time.sleep(5)
         self._start_periodic_updates()
 
     def _start_periodic_updates(self):
@@ -66,7 +68,6 @@ class Router:
             time.sleep(self.update_interval)
 
     # ------------------ SUMARIZAÇÃO ------------------
-
     def to_int(self, ip: str) -> int:
         """Converte IP string para inteiro."""
         a, b, c, d = map(int, ip.split('.'))
@@ -172,41 +173,56 @@ class Router:
             
             # Adiciona as rotas sumarizadas à tabela final
             for cidr, cost in merged_routes:
-                summarized[cidr] = {'cost': cost, 'next_hop': next_hop}
+                if self.routing_table.get(cidr):
+                    summarized[cidr] = self.routing_table[cidr]
+                else:
+                    summarized[cidr] = {'cost': cost, 'next_hop': next_hop}
 
         return summarized
 
-    # ------------------ ENVIO DE ATUALIZAÇÕES ------------------
+    # ------------------ ENVIO DE ATUALIZAÇÕES COM SPLIT HORIZON ------------------
 
     def send_updates_to_neighbors(self):
         """
         Envia a tabela de roteamento (sumarizada) para todos os vizinhos.
+        Aplica Split Horizon para evitar loops em topologias estrela.
         Detecta vizinhos que falharam e marca suas rotas como inválidas.
         """
         # Sumariza a tabela antes de enviar
         summarized_table = self._summarize_table(self.routing_table)
+        self.routing_table = self._summarize_table(self.routing_table)
+        # summarized_table = self.routing_table
         
         # Remove rotas com custo infinito antes de enviar (poison reverse)
         clean_table = {}
         for dest, info in summarized_table.items():
-            if info['cost'] < self.INFINITY:
+            if info['cost'] < self.INFINITY and '/' in dest:
                 clean_table[dest] = info
-
-        payload = {
-            "sender_address": self.my_address,
-            "routing_table": clean_table
-        }
 
         newly_failed = set()
         recovered_neighbors = set()
         
         for neighbor_address in self.neighbors:
+            # 🔧 SPLIT HORIZON: não anuncia para um vizinho as rotas aprendidas dele mesmo
+            table_for_neighbor = {}
+            for dest, info in clean_table.items():
+                # Só envia a rota se o next_hop NÃO for o próprio vizinho que vai receber
+                if info['next_hop'] != neighbor_address:
+                    table_for_neighbor[dest] = info
+                else:
+                    print(f"Split Horizon: não enviando rota {dest} para {neighbor_address} (aprendida dele mesmo)")
+
+            payload = {
+                "sender_address": self.my_address,
+                "routing_table": table_for_neighbor
+            }
+
             url = f'http://{neighbor_address}/receive_update'
             try:
-                print(f"Enviando tabela para {neighbor_address}")
+                print(f"Enviando tabela para {neighbor_address} ({len(table_for_neighbor)} rotas)")
                 response = requests.post(url, json=payload, timeout=5)
                 
-                # 🔧 CORREÇÃO: Se o vizinho estava marcado como falho e agora respondeu
+                # Se o vizinho estava marcado como falho e agora respondeu
                 if neighbor_address in self.failed_neighbors:
                     print(f"Vizinho {neighbor_address} voltou a funcionar!")
                     self.failed_neighbors.remove(neighbor_address)
@@ -261,29 +277,42 @@ class Router:
         print("Enviando triggered update devido a mudança na topologia...")
         self.send_updates_to_neighbors()
 
-    # ------------------ BELLMAN-FORD ------------------
+    # ------------------ BELLMAN-FORD OTIMIZADO PARA ESTRELA ------------------
 
     def update_table_using_bellman_ford(self, sender_address, sender_table):
         """
         Atualiza a tabela de roteamento usando o algoritmo de Bellman-Ford.
+        Otimizado para topologias estrela - permite aprendizado de rotas via hub.
         """
-        if sender_address not in self.routing_table:
+        if sender_address not in self.routing_table and sender_address not in self.neighbors:
             print(f"Ignorando update de {sender_address} - não é vizinho conhecido")
             return
+
+        self.routing_table[sender_address]['cost'] = self.neighbors[sender_address]
+        self.routing_table[sender_address]['next_hop'] = sender_address
+
+        for failed in self.failed_neighbors:
+            self.routing_table[failed]['cost'] = self.INFINITY
 
         routes_changed = False
 
         for destination, info in sender_table.items():
-            # Ignora rotas para si mesmo
+            # 🔧 CORREÇÃO: só ignora se o destino for minha própria rede
+            if destination == self.my_network:
+                print(f"Ignorando rota para minha própria rede: {destination}")
+                continue
+
+            # Ignora rotas para si mesmo (endereço do roteador)
             if destination == self.my_address:
                 continue
 
-            # Ignora se o next_hop aponta para este roteador (evita loops)
-            if info.get('next_hop') == self.my_address:
-                continue
+            # 🔧 REMOVIDO: o bloqueio que impedia aprendizado via hub
+            # Agora permite aprender rotas mesmo se next_hop apontar para mim
+            # (isso é necessário em topologias estrela)
 
             # Calcula o novo custo via este vizinho
-            link_cost = self.routing_table[sender_address]['cost']
+
+            link_cost = self.neighbors[sender_address]
             new_cost = link_cost + info['cost']
 
             # Limita o custo ao infinito
@@ -292,8 +321,9 @@ class Router:
 
             current_route = self.routing_table.get(destination)
 
-            if current_route is None:
+            if current_route is None and sender_address in self.neighbors:
                 # Nova rota
+
                 self.routing_table[destination] = {
                     'cost': new_cost,
                     'next_hop': sender_address
@@ -328,6 +358,7 @@ class Router:
             self.iteration += 1
             print(f"Tabela atualizada (iteração {self.iteration}):")
             print(json.dumps(self.routing_table, indent=4))
+        self.routing_table = self._summarize_table(self.routing_table)
 
     # ------------------ LIMPEZA DE ROTAS INVÁLIDAS ------------------
     
@@ -342,6 +373,37 @@ class Router:
             del self.routing_table[dest]
             print(f"Removida rota inválida: {dest}")
 
+    # ------------------ DEBUG E ANÁLISE ------------------
+    
+    def print_topology_analysis(self):
+        """Imprime análise da topologia para debug."""
+        print("\n=== ANÁLISE DA TOPOLOGIA ===")
+        print(f"Roteador: {self.my_address}")
+        print(f"Rede própria: {self.my_network}")
+        print(f"Vizinhos diretos: {list(self.neighbors.keys())}")
+        print(f"Vizinhos falhos: {list(self.failed_neighbors)}")
+        
+        # Conta rotas por next_hop
+        next_hop_count = {}
+        for dest, info in self.routing_table.items():
+            nh = info['next_hop']
+            next_hop_count[nh] = next_hop_count.get(nh, 0) + 1
+        
+        print("Distribuição de rotas por next_hop:")
+        for nh, count in next_hop_count.items():
+            print(f"  {nh}: {count} rotas")
+        
+        # Identifica se é hub (muitas rotas com next_hop diferente do próprio endereço)
+        external_routes = sum(1 for info in self.routing_table.values() 
+                            if info['next_hop'] not in [self.my_address, self.my_network])
+        
+        if len(self.neighbors) > 2 and external_routes < len(self.neighbors):
+            print("🌟 POSSÍVEL HUB: Este roteador parece ser central na topologia")
+        elif external_routes > len(self.neighbors):
+            print("📡 SPOKE: Este roteador aprende muitas rotas via outros")
+        
+        print("============================\n")
+
 
 # --- API ENDPOINTS ---
 app = Flask(__name__)
@@ -352,10 +414,11 @@ def get_routes():
     """Endpoint para visualizar a tabela de roteamento atual."""
     if router_instance:
         # Limpa rotas inválidas antes de mostrar
+
         router_instance.cleanup_invalid_routes()
         
         return jsonify({
-            "message": "Tabela de roteamento atual",
+            "message": "Tabela de roteamento atual (otimizada para estrela)",
             "vizinhos": router_instance.neighbors,
             "my_network": router_instance.my_network,
             "my_address": router_instance.my_address,
@@ -363,6 +426,27 @@ def get_routes():
             "failed_neighbors": list(router_instance.failed_neighbors),
             "routing_table": router_instance.routing_table,
             "summarized_table": router_instance._summarize_table(router_instance.routing_table)
+        })
+    return jsonify({"error": "Roteador não inicializado"}), 500
+
+@app.route('/topology', methods=['GET'])
+def get_topology_analysis():
+    """Endpoint para análise da topologia."""
+    if router_instance:
+        router_instance.print_topology_analysis()
+        
+        # Conta rotas por next_hop para API
+        next_hop_count = {}
+        for dest, info in router_instance.routing_table.items():
+            nh = info['next_hop']
+            next_hop_count[nh] = next_hop_count.get(nh, 0) + 1
+        
+        return jsonify({
+            "router_address": router_instance.my_address,
+            "neighbors": list(router_instance.neighbors.keys()),
+            "failed_neighbors": list(router_instance.failed_neighbors),
+            "routes_by_next_hop": next_hop_count,
+            "total_routes": len(router_instance.routing_table)
         })
     return jsonify({"error": "Roteador não inicializado"}), 500
 
@@ -380,7 +464,7 @@ def receive_update():
         return jsonify({"error": "Missing sender_address or routing_table"}), 400
 
     print(f"Iteração número: {router_instance.iteration}")
-    print(f"Recebida atualização de {sender_address}:")
+    print(f"Recebida atualização de {sender_address} com {len(sender_table)} rotas:")
     print(json.dumps(sender_table, indent=4))
 
     # Aplica o algoritmo de Bellman-Ford
@@ -392,7 +476,7 @@ def receive_update():
     return jsonify({"status": "success", "message": "Update received"}), 200
 
 if __name__ == '__main__':
-    parser = ArgumentParser(description="Simulador de roteador com vetor de distância")
+    parser = ArgumentParser(description="Simulador de roteador com vetor de distância (otimizado para estrela)")
     parser.add_argument('-p', '--port', type=int, default=5000, help="Porta para executar o roteador.")
     parser.add_argument('-f', '--file', type=str, required=True, help="Arquivo CSV de configuração de vizinhos.")
     parser.add_argument('--network', type=str, required=True, help="Rede administrada por este roteador (ex: 10.0.1.0/24).")
@@ -414,12 +498,11 @@ if __name__ == '__main__':
         exit(1)
 
     my_full_address = f"127.0.0.1:{args.port}"
-    print("--- INICIANDO ROTEADOR ---")
     print(f"Endereço: {my_full_address}")
     print(f"Rede local: {args.network}")
     print(f"Vizinhos diretos: {neighbors_config}")
     print(f"Intervalo de atualização: {args.interval}s")
-    print("--------------------------")
+    print("--------------------------------------------------")
 
     router_instance = Router(
         my_address=my_full_address,
