@@ -292,7 +292,9 @@ class Router:
         self.routing_table[sender_address]['next_hop'] = sender_address
 
         for failed in self.failed_neighbors:
+            self.routing_table[failed] = {}
             self.routing_table[failed]['cost'] = self.INFINITY
+            self.routing_table[failed]['next_hop'] = failed
 
         routes_changed = False
 
